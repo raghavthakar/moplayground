@@ -263,7 +263,11 @@ def train_policy(
         if steps_out is not None:
             steps_out.append(phase_step)
         if archive is not None and 'reward' in metrics:
-            n_new = archive.ingest(num_steps, metrics['reward'])
+            n_new = archive.ingest(
+                num_steps,
+                metrics['reward'],
+                unlocked=metrics.get('threshold_crossed', None),
+            )
             archive.annotate(metrics)
             archive.save_csv(output_dir / 'archive.csv')
             archive.attach_checkpoint(

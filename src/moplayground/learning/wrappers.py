@@ -79,10 +79,30 @@ class EpisodicThresholdWrapper(Wrapper):
         super().__init__(env)
         self.thresholds = jnp.asarray(thresholds, dtype=jnp.float32)
 
+    def reset(self, rng: jax.Array) -> State:
+        state = self.env.reset(rng)
+        state.info['threshold_crossed'] = jnp.zeros_like(
+            state.reward, dtype=jnp.bool_
+        )
+        # Zero the ungated step-0 reset reward so it never leaks into returns.
+        return state.replace(reward=jnp.zeros_like(state.reward))
+
     def step(self, state: State, action: jax.Array) -> State:
+        prev_crossed = state.info.get(
+            'threshold_crossed',
+            jnp.zeros_like(state.reward, dtype=jnp.bool_),
+        )
+        prev_done = state.info['episode_done']
+        # Episode boundaries always clear the latch.
+        prev_crossed = jnp.where(
+            prev_done[:, jnp.newaxis] > 0, False, prev_crossed
+        )
         nstate = self.env.step(state, action)
         running = nstate.info['episode_metrics']['sum_reward']
-        gate = (running >= self.thresholds).astype(nstate.reward.dtype)
+        # Latch crossings so negative per-step rewards cannot re-close the gate.
+        crossed = prev_crossed | (running >= self.thresholds)
+        nstate.info['threshold_crossed'] = crossed
+        gate = crossed.astype(nstate.reward.dtype)
         return nstate.replace(reward=nstate.reward * gate)
 
 
@@ -92,10 +112,17 @@ class MultiObjectiveEvalWrapper(Wrapper):
     def reset(self, rng: jax.Array) -> State:
         reset_state = self.env.reset(rng)
         reset_state.metrics['reward'] = reset_state.reward
+        episode_metrics = jax.tree_util.tree_map(
+            jnp.zeros_like, reset_state.metrics
+        )
+        # Keep episodic reward accumulator at zeros (exclude step-0 reset).
+        episode_metrics['reward'] = jnp.zeros_like(reset_state.reward)
+        if 'threshold_crossed' in reset_state.info:
+            episode_metrics['threshold_crossed'] = jnp.zeros_like(
+                reset_state.reward, dtype=jnp.bool_
+            )
         eval_metrics = EvalMetrics(
-            episode_metrics=jax.tree_util.tree_map(
-                jnp.zeros_like, reset_state.metrics
-            ),
+            episode_metrics=episode_metrics,
             active_episodes=jnp.ones(reset_state.reward.shape[0]),
             episode_steps=jnp.zeros(reset_state.reward.shape[0]),
         )
@@ -116,16 +143,29 @@ class MultiObjectiveEvalWrapper(Wrapper):
             state_metrics.episode_steps,
         )
         old_reward = state_metrics.episode_metrics['reward'].copy()
-        new_reward = nstate.metrics['reward'].copy()
         del state_metrics.episode_metrics['reward']
-        del nstate.metrics['reward']
+        old_crossed = None
+        if 'threshold_crossed' in state_metrics.episode_metrics:
+            old_crossed = state_metrics.episode_metrics['threshold_crossed']
+            del state_metrics.episode_metrics['threshold_crossed']
+        if 'reward' in nstate.metrics:
+            del nstate.metrics['reward']
         episode_metrics = jax.tree_util.tree_map(
             lambda a, b: a + b * state_metrics.active_episodes,
             state_metrics.episode_metrics,
             nstate.metrics,
         )
         nstate.metrics['reward'] = nstate.reward
-        episode_metrics['reward'] = old_reward + new_reward * state_metrics.active_episodes[:, jnp.newaxis]
+        # Accumulate the current step reward directly (no off-by-one shift).
+        episode_metrics['reward'] = (
+            old_reward
+            + nstate.reward * state_metrics.active_episodes[:, jnp.newaxis]
+        )
+        if old_crossed is not None and 'threshold_crossed' in nstate.info:
+            episode_metrics['threshold_crossed'] = old_crossed | (
+                nstate.info['threshold_crossed']
+                & (state_metrics.active_episodes[:, jnp.newaxis] > 0)
+            )
         active_episodes = state_metrics.active_episodes * (1 - nstate.done)
 
         eval_metrics = EvalMetrics(

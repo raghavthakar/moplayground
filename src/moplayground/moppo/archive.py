@@ -50,13 +50,14 @@ class ExtrinsicArchive:
             return np.zeros((0, int(self.thresholds.shape[0])), dtype=float)
         return np.stack(self.returns, axis=0)
 
-    def ingest(self, step: int, rewards) -> int:
+    def ingest(self, step: int, rewards, unlocked=None) -> int:
         """Add unique gated eval returns that unlock at least one objective.
 
-        ``rewards`` is ``(n_eval, n_obj)`` from the threshold-gated eval env,
-        where sub-threshold objectives are ``0.0`` and unlocked objectives have
-        strictly positive surplus ``r_i > 0.0``. Identical rows (deterministic
-        eval) collapse to one member via rounding.
+        ``rewards`` is ``(n_eval, n_obj)`` from the threshold-gated eval env.
+        When ``unlocked`` is provided (latched ``threshold_crossed`` flags),
+        membership uses that mask instead of ``rewards > 0.0`` — required for
+        environments with negative thresholds/returns (e.g. MOWalker energy).
+        Identical rows (deterministic eval) collapse to one member via rounding.
         """
         if hasattr(rewards, 'block_until_ready'):
             rewards = rewards.block_until_ready()
@@ -65,10 +66,17 @@ class ExtrinsicArchive:
             rewards = rewards[None, :]
         if rewards.size == 0:
             return 0
+        if unlocked is not None:
+            unlocked = np.asarray(unlocked, dtype=bool)
+            if unlocked.ndim == 1:
+                unlocked = unlocked[None, :]
         added = 0
         step = int(step)
-        for r in rewards:
-            if not np.any(r > 0.0):
+        for idx, r in enumerate(rewards):
+            if unlocked is not None:
+                if not np.any(unlocked[idx]):
+                    continue
+            elif not np.any(r > 0.0):
                 continue
             key = tuple(np.round(r.astype(float), 3).tolist())
             if key in self._seen:

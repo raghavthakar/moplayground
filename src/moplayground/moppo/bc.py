@@ -46,25 +46,35 @@ def standard_eval_preferences(num_objectives: int) -> list[np.ndarray]:
     return [np.ones(num_objectives, dtype=np.float32) / num_objectives]
 
 
-def _unlock_fraction(rewards: np.ndarray, thresholds: list[float] | None) -> dict:
+def _unlock_fraction(
+    unlocked: np.ndarray | None,
+    rewards: np.ndarray,
+    thresholds: list[float] | None,
+) -> dict:
     """Fraction of evaluated preferences that cross each threshold.
 
-    ``rewards`` are collected on the threshold-gated ``demo_env``, where any
-    objective that stays below its threshold has episodic return ``0.0`` and
-    any unlocked objective has positive surplus ``> 0.0``.
+    Prefers latched ``threshold_crossed`` fractions when available; falls back
+    to ``rewards > 0.0`` for ungated / legacy eval paths.
     """
     if thresholds is None or len(thresholds) == 0:
         return {}
     thr = np.asarray(thresholds, dtype=float)
-    # rewards must be (num_preferences, num_objectives); bail out otherwise so a
-    # shape surprise degrades to "no unlock stats" instead of crashing the run.
-    if rewards.ndim != 2 or rewards.shape[1] < len(thr):
+    # Prefer explicit unlock flags; otherwise derive from rewards.
+    if unlocked is not None:
+        flags = np.asarray(unlocked, dtype=bool)
+    else:
+        # rewards must be (num_preferences, num_objectives); bail out otherwise so a
+        # shape surprise degrades to "no unlock stats" instead of crashing the run.
+        if rewards.ndim != 2 or rewards.shape[1] < len(thr):
+            return {}
+        flags = rewards[:, : len(thr)] > 0.0
+    if flags.ndim != 2 or flags.shape[1] < len(thr):
         return {}
     out = {}
-    unlocked = rewards[:, : len(thr)] > 0.0
+    flags = flags[:, : len(thr)]
     for i in range(len(thr)):
-        out[f'unlock_obj_{i}'] = float(unlocked[:, i].mean())
-    out['unlock_both'] = float(unlocked.all(axis=1).mean())
+        out[f'unlock_obj_{i}'] = float(flags[:, i].mean())
+    out['unlock_both'] = float(flags.all(axis=1).mean())
     return out
 
 
@@ -98,6 +108,10 @@ def evaluate_hypernetwork(
     eval_env = MultiObjectiveEvalWrapper(env)
     unroll_len = episode_length // action_repeat
 
+    # Probe once (outside jit) so the compiled rollout has a fixed return type.
+    _probe = eval_env.reset(jax.random.split(jax.random.PRNGKey(seed), num_eval_envs))
+    _track_crossed = 'threshold_crossed' in _probe.info['eval_metrics'].episode_metrics
+
     @jax.jit
     def rollout(pref, key):
         directive = jnp.asarray(pref, dtype=jnp.float32)
@@ -108,16 +122,31 @@ def evaluate_hypernetwork(
         )[0]
         # episode_metrics['reward'] is (num_eval_envs, num_objectives); average
         # the parallel rollouts into one return vector for this preference.
-        episodic_return = final_state.info['eval_metrics'].episode_metrics['reward']
-        return jnp.mean(episodic_return, axis=0)
+        em = final_state.info['eval_metrics'].episode_metrics
+        episodic_return = jnp.mean(em['reward'], axis=0)
+        if _track_crossed:
+            crossed = jnp.mean(
+                em['threshold_crossed'].astype(jnp.float32), axis=0
+            )
+            return episodic_return, crossed
+        return episodic_return, jnp.zeros_like(episodic_return)
 
     key = jax.random.PRNGKey(seed)
     rewards = []
+    crossed_fracs = []
     for pref in prefs:
         key, sub = jax.random.split(key)
-        rewards.append(np.asarray(rollout(pref, sub), dtype=float))
+        ret, crossed = rollout(pref, sub)
+        rewards.append(np.asarray(ret, dtype=float))
+        if _track_crossed:
+            crossed_fracs.append(np.asarray(crossed, dtype=float))
     rewards = np.stack(rewards, axis=0).astype(float)  # (num_preferences, num_objectives)
     directives = np.stack(prefs, axis=0).astype(float)
+    unlocked = (
+        (np.stack(crossed_fracs, axis=0) > 0.0)
+        if crossed_fracs
+        else None
+    )
 
     try:
         stats = compute_pareto_statistics(rewards, ref_point_max=ref_point_max)
@@ -134,7 +163,7 @@ def evaluate_hypernetwork(
         'jump_max': float(rewards[:, 1].max()) if rewards.shape[1] >= 2 else float('nan'),
         'rewards': rewards.tolist(),
         'directives': directives.tolist(),
-        **_unlock_fraction(rewards, thresholds),
+        **_unlock_fraction(unlocked, rewards, thresholds),
     }
 
     if teacher_objectives is not None:

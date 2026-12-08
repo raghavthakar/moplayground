@@ -186,9 +186,14 @@ class ExtrinsicBreakthroughEvaluator:
         }
 
         if self.unlock_thresholds is not None:
-            # eval_env is wrapped with EpisodicThresholdWrapper, so returns
-            # below threshold are 0.0 and unlocked objectives have r_i > 0.0.
-            unlocked = rewards > 0.0
+            # Prefer the latched threshold_crossed flag (handles negative
+            # thresholds / gated returns). Fall back to rewards > 0.0.
+            unlocked = eval_metrics.episode_metrics.get('threshold_crossed', None)
+            if unlocked is not None:
+                unlocked = np.asarray(unlocked, dtype=bool)
+                metrics['threshold_crossed'] = unlocked
+            else:
+                unlocked = rewards > 0.0
             for i in range(self.num_objs):
                 metrics[f'eval/unlock/obj_{i}'] = float(np.mean(unlocked[:, i]))
             metrics['eval/unlock/any'] = float(np.mean(np.any(unlocked, axis=1)))
