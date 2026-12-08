@@ -8,7 +8,7 @@ import moplayground as mop
 import minimal_mjx as mm
 
 
-def get_pareto_rollout(env, N_STEPS, make_policy):
+def get_pareto_rollout(env, N_STEPS, make_policy, thresholds=None):
     """Build a jit/vmapped rollout fn that sweeps a batch of (key, directive, params).
 
     The same scaffold works for any algorithm — algorithm-specific details live
@@ -16,10 +16,13 @@ def get_pareto_rollout(env, N_STEPS, make_policy):
 
     Parameters
     ----------
-    env : the brax/mjx environment to roll out in.
+    env : the brax/mjx environment to roll out in (unbatched; no ``mo_wrapper``).
     N_STEPS : int, number of env steps per rollout.
     make_policy : callable with signature
         ``(params, deterministic, directive) -> policy(obs, key) -> (action, extras)``.
+    thresholds : optional per-objective episodic thresholds. When set, applies the
+        same latched gating as ``EpisodicThresholdWrapper`` inside the unbatched
+        rollout (no ``VmapWrapper`` / ``BraxAutoResetWrapper`` required).
 
     Returns
     -------
@@ -28,13 +31,38 @@ def get_pareto_rollout(env, N_STEPS, make_policy):
         the per-objective episodic return, shape ``(NUM_ENVS, num_objs)``.
     """
     policy_rng = jax.random.PRNGKey(0)
+    thr = (
+        None
+        if thresholds is None
+        else jax.numpy.asarray(thresholds, dtype=jax.numpy.float32)
+    )
 
     def step_fn(carry, _, policy):
-        state, old_reward = carry
+        if thr is None:
+            state, old_reward = carry
+            action, _ = policy(state.obs, policy_rng)
+            new_state = env.step(state, action)
+            # accumulate per-objective reward, masking out steps after termination
+            return (
+                new_state,
+                old_reward + new_state.reward * (1 - new_state.done),
+            ), None
+
+        state, old_reward, running_sum, crossed = carry
         action, _ = policy(state.obs, policy_rng)
         new_state = env.step(state, action)
-        # accumulate per-objective reward, masking out steps after termination
-        return (new_state, old_reward + new_state.reward * (1 - new_state.done)), None
+        alive = 1 - new_state.done
+        # Track ungated episodic return; latch crossings so negative steps cannot
+        # re-close the gate (matches EpisodicThresholdWrapper).
+        running_sum = running_sum + new_state.reward * alive
+        crossed = crossed | (running_sum >= thr)
+        gated = new_state.reward * crossed.astype(new_state.reward.dtype)
+        return (
+            new_state,
+            old_reward + gated * alive,
+            running_sum,
+            crossed,
+        ), None
 
     def rollout(key, directive, params):
         policy = make_policy(
@@ -44,7 +72,17 @@ def get_pareto_rollout(env, N_STEPS, make_policy):
         )
         scan_step_fn = functools.partial(step_fn, policy=policy)
         state = env.reset(key)
-        carry = (state, state.reward)
+        # Start from zeros so the fake step-0 reset reward is never counted.
+        zeros = jax.numpy.zeros_like(state.reward)
+        if thr is None:
+            carry = (state, zeros)
+        else:
+            carry = (
+                state,
+                zeros,
+                zeros,  # running_sum
+                jax.numpy.zeros_like(state.reward, dtype=jax.numpy.bool_),
+            )
         return jax.lax.scan(scan_step_fn, carry, (), N_STEPS)
 
     return jax.jit(jax.vmap(rollout, in_axes=(0, 0, None)))
@@ -99,6 +137,7 @@ def compute_fronts(
     load_params_fn,
     model_files_per_config,
     save_results,
+    thresholds=None,
 ):
     """Run rollouts for every checkpoint in every run over a fixed batch of
     randomly sampled directives, and return the resulting Pareto fronts.
@@ -131,6 +170,8 @@ def compute_fronts(
     save_results : if True, dump per-checkpoint returns to
         ``{cfg.save_dir}/{cfg.name}/obj{j}.txt`` (where ``cfg`` is the file's
         owning config and ``j`` is its index within that config's checkpoints).
+    thresholds : optional per-objective thresholds forwarded to
+        :func:`get_pareto_rollout` for latched sparse gating.
 
     Returns
     -------
@@ -144,7 +185,9 @@ def compute_fronts(
     NUM_OBJS = len(configs[0]['env_config']['reward']['optimization']['objectives'])
     tradeoffs = jax.random.dirichlet(rng, alpha=np.ones(NUM_OBJS), shape=(NUM_ENVS,))
 
-    run_rollouts = get_pareto_rollout(env, N_STEPS, make_policy)
+    run_rollouts = get_pareto_rollout(
+        env, N_STEPS, make_policy, thresholds=thresholds,
+    )
 
     flat = []
     for cfg, files in zip(configs, model_files_per_config):
@@ -154,7 +197,9 @@ def compute_fronts(
     rewards_over_iters = []
     for cfg, j, file in tqdm(flat):
         params = load_params_fn(file)
-        (_, rewards), _ = run_rollouts(keys, tradeoffs, params)
+        # carry is (state, returns[, running_sum, crossed]); returns is always index 1
+        final_carry, _ = run_rollouts(keys, tradeoffs, params)
+        rewards = final_carry[1]
         rewards_over_iters.append(rewards)
         if save_results:
             pd.DataFrame.from_dict(
@@ -169,7 +214,7 @@ def compute_fronts(
 
 
 def get_morlax_fronts(config, rng, env, N_STEPS, NUM_ENVS, save_results=False,
-                      only_final=False):
+                      only_final=False, thresholds=None):
     """Compute Pareto fronts for one or more MORLAX (hypernetwork) runs.
 
     Parameters
@@ -188,6 +233,7 @@ def get_morlax_fronts(config, rng, env, N_STEPS, NUM_ENVS, save_results=False,
     save_results : if True, dump per-checkpoint returns to
         ``{cfg.save_dir}/{cfg.name}/obj{j}.txt`` for each owning config.
     only_final : if True, evaluate only the final checkpoint of each config.
+    thresholds : optional per-objective thresholds for latched sparse gating.
 
     Returns
     -------
@@ -216,11 +262,12 @@ def get_morlax_fronts(config, rng, env, N_STEPS, NUM_ENVS, save_results=False,
     return compute_fronts(
         configs, rng, env, N_STEPS, NUM_ENVS,
         make_policy, load_params_fn, model_files_per_config, save_results,
+        thresholds=thresholds,
     )
 
 
 def get_amor_fronts(config, rng, env, N_STEPS, NUM_ENVS, save_results=False,
-                    only_final=False):
+                    only_final=False, thresholds=None):
     """Compute Pareto fronts for one or more AMOR (tradeoff-conditioned) runs.
 
     Parameters
@@ -239,6 +286,7 @@ def get_amor_fronts(config, rng, env, N_STEPS, NUM_ENVS, save_results=False,
     save_results : if True, dump per-checkpoint returns to
         ``{cfg.save_dir}/{cfg.name}/obj{j}.txt`` for each owning config.
     only_final : if True, evaluate only the final checkpoint of each config.
+    thresholds : optional per-objective thresholds for latched sparse gating.
 
     Returns
     -------
@@ -285,4 +333,5 @@ def get_amor_fronts(config, rng, env, N_STEPS, NUM_ENVS, save_results=False,
     return compute_fronts(
         configs, rng, env, N_STEPS, NUM_ENVS,
         make_policy, load_params_fn, model_files_per_config, save_results,
+        thresholds=thresholds,
     )

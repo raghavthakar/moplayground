@@ -82,19 +82,38 @@ def arch_key(cfg):
     raise ValueError(f"Unknown algorithm '{cfg.algorithm}' in {cfg.name}")
 
 
-def regenerate_group(group_cfgs, n_steps: int, num_envs: int):
+def _thresholds_from_cfg(cfg):
+    """Return episodic thresholds when sparse gating is enabled, else None."""
+    thr_cfg = cfg.env_config.reward.get('episodic_threshold', None)
+    if thr_cfg is None or not thr_cfg.get('enabled', False):
+        return None
+    return list(thr_cfg.thresholds)
+
+
+def regenerate_group(group_cfgs, n_steps: int, num_envs: int, gated: bool = False):
     """Run dense rollouts for every checkpoint of every config in a group.
 
     All configs in ``group_cfgs`` must share env + network architecture (the
     grouping in main() guarantees this). The rollout JIT is built once and
     reused across every checkpoint of every config.
+
+    When ``gated`` is True, pass config thresholds into ``get_pareto_rollout``'s
+    lightweight unbatched latched-gating branch so offline HV matches sparse
+    online training HV (without ``mo_wrapper`` / Vmap / AutoReset).
     """
     algo = group_cfgs[0].algorithm
     env, _ = mop.envs.create_environment(group_cfgs[0], for_training=True)
+    thresholds = _thresholds_from_cfg(group_cfgs[0]) if gated else None
+    if gated and thresholds is None:
+        print(
+            f'[warn] --gated set but {group_cfgs[0].name} has no enabled '
+            f'episodic_threshold; rolling out ungated.'
+        )
     fn = pareto_eval.get_morlax_fronts if algo == 'morlax' else pareto_eval.get_amor_fronts
     fn(
         config=group_cfgs, rng=jax.random.PRNGKey(0), env=env,
         N_STEPS=n_steps, NUM_ENVS=num_envs, save_results=True,
+        thresholds=thresholds,
     )
 
 
@@ -256,6 +275,9 @@ def main():
                         help='Env steps per rollout when regenerating (default 500).')
     parser.add_argument('--num-envs', type=int, default=NUM_ENVS_DEFAULT,
                         help='Number of parallel directive samples per checkpoint (default 1024).')
+    parser.add_argument('--gated', action='store_true', default=False,
+                        help='Apply latched episodic-threshold gating in offline rollouts '
+                             '(matches sparse training eval; no mo_wrapper).')
     args = parser.parse_args()
 
     folder  = Path(args.folder).resolve()
@@ -287,7 +309,12 @@ def main():
 
         for group_runs in groups.values():
             group_cfgs = [cfgs[r.name] for r in group_runs]
-            regenerate_group(group_cfgs, n_steps=args.n_steps, num_envs=args.num_envs)
+            regenerate_group(
+                group_cfgs,
+                n_steps=args.n_steps,
+                num_envs=args.num_envs,
+                gated=args.gated,
+            )
 
     names, datas = [], []
     for r in runs:
