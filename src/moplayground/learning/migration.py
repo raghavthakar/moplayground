@@ -9,9 +9,11 @@ A single sample budget is split between two phases of one MOHopper run:
      cold MORLAX hypernetwork by behavioral cloning. Each teacher's preference
      label is read from its POSITION on the Pareto front (its objective vector
      normalized to the simplex) -- no hand assignment.
-     3. Finetuning: standard MORLAX trains for the rest of the budget, its policy
+     3. Finetuning: MORLAX trains for the rest of the budget, its policy
      initialized from the BC hypernetwork and the observation normalizer that
-     hypernetwork was cloned under. MORLAX training itself is unchanged.
+     hypernetwork was cloned under. With a BC init, the critic warms up for
+     ``critic_warmup_epochs`` while policy weights and their Adam state stay
+     fixed.
 
 Both phases reuse ``train_policy`` verbatim (phase 2 via a ``handle_params``
 override that injects the BC init), so nothing about either trainer is forked.
@@ -177,13 +179,24 @@ def build_bc_init(config, env, explore_dir, run=None):
 
     demo_env = mo_wrapper(env, episode_length=episode_length, action_repeat=action_repeat)
     num_episodes = int(mp.demos.num_episodes)
+    min_action_std = float(mp.demos.get('min_action_std', 0.35))
+    max_action_std = float(mp.demos.get('max_action_std', 0.75))
+    max_abs_obs = float(mp.demos.get('max_abs_obs', 1e4))
+    filter_unlocking = bool(mp.demos.get('filter_unlocking', True))
+    pref_jitter_std = float(mp.bc.get('pref_jitter_std', 0.05))
 
     buffer = teacher_demos.demo_buffer_to_jax(
         teacher_demos.collect_all_teachers(
             demo_env,
             teacher_specs,
-            num_steps=num_episodes * episode_length,
+            num_episodes=num_episodes,
+            episode_length=episode_length,
+            action_repeat=action_repeat,
             seed=seed,
+            min_action_std=min_action_std,
+            max_action_std=max_action_std,
+            max_abs_obs=max_abs_obs,
+            filter_unlocking=filter_unlocking,
         )
     )
 
@@ -265,6 +278,7 @@ def build_bc_init(config, env, explore_dir, run=None):
         batch_size=bc_batch,
         lr=bc_lr,
         seed=seed,
+        pref_jitter_std=pref_jitter_std,
         run=run,
     )
 
@@ -369,13 +383,17 @@ def train_migration(config, env, eval_env, run_factory=None):
     finetune_cfg.name = f'{base_name}/finetune'
     finetune_cfg.learning_params.base_ppo_params.num_timesteps = int(mp.finetune_steps)
 
+    critic_warmup_epochs = int(mp.get('critic_warmup_epochs', 2))
+
     def handle_params(cfg):
         train_fn, network_factory = setup_morlax(cfg)
-        train_fn = functools.partial(
-            train_fn,
+        train_kwargs = dict(
             init_hypernetwork_params=init_hypernetwork_params,
             init_normalizer_params=init_normalizer_params,
         )
+        if init_hypernetwork_params is not None:
+            train_kwargs['critic_warmup_epochs'] = critic_warmup_epochs
+        train_fn = functools.partial(train_fn, **train_kwargs)
         return train_fn, network_factory
 
     print(

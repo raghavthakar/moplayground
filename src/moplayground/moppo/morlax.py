@@ -178,6 +178,54 @@ def _seed_normalizer(obs_shape, init_normalizer_params):
     return seeded
 
 
+def _path_names(path) -> list[str]:
+    names = []
+    for part in path:
+        if hasattr(part, 'key'):
+            names.append(str(part.key))
+        elif hasattr(part, 'name'):
+            names.append(str(part.name))
+        else:
+            names.append(str(part))
+    return names
+
+
+def _has_decoupled_policy(hypernetwork_params) -> bool:
+    """True when policy weights live under their own ``policy*`` subtrees."""
+    params = hypernetwork_params
+    if hasattr(params, 'keys') and 'params' in list(params.keys()):
+        params = params['params']
+    if not hasattr(params, 'keys'):
+        return False
+    return any(str(key).startswith('policy') for key in params.keys())
+
+
+def _policy_value_labels(params: losses.MORLAXNetworkParams):
+    """Label every ``policy*`` leaf ``'policy'`` and every other leaf ``'value'``.
+
+    The label pytree keeps the parameter node's types (dict / FrozenDict) so
+    ``optax.multi_transform`` sees the same structure as the hypernetwork.
+    """
+    def label_leaf(path, _value):
+        names = _path_names(path)
+        is_policy = False
+        if 'params' in names:
+            index = names.index('params')
+            if index + 1 < len(names) and names[index + 1].startswith('policy'):
+                is_policy = True
+        return 'policy' if is_policy else 'value'
+
+    return jax.tree_util.tree_map_with_path(label_leaf, params)
+
+
+def _zero_policy_grads(grads, policy_mask):
+    return jax.tree_util.tree_map(
+        lambda grad, is_policy: jnp.where(is_policy, jnp.zeros_like(grad), grad),
+        grads,
+        policy_mask,
+    )
+
+
 def _maybe_wrap_env(
     env: envs.Env,
     wrap_env: bool,
@@ -353,6 +401,8 @@ def train(
     ]                       = factory.make_morlax_networks,
     init_hypernetwork_params: dict = None,
     init_normalizer_params  : Optional[running_statistics.RunningStatisticsState] = None,
+    critic_warmup_epochs    : int = 0,
+    epoch_callback          : Optional[Callable[..., None]] = None,
     seed                    : int = 0,
     use_pmap_on_reset       : bool = True,
     # eval
@@ -441,13 +491,49 @@ def train(
         morlax_networks
     )
 
-    optimizer = optax.adam(learning_rate=learning_rate)
-    if max_grad_norm is not None:
-        # TODO(btaba): Move gradient clipping to `training/gradients.py`.
-        optimizer = optax.chain(
-            optax.clip_by_global_norm(max_grad_norm),
-            optax.adam(learning_rate=learning_rate),
+    def _base_optimizer():
+        if max_grad_norm is not None:
+            # TODO(btaba): Move gradient clipping to `training/gradients.py`.
+            return optax.chain(
+                optax.clip_by_global_norm(max_grad_norm),
+                optax.adam(learning_rate=learning_rate),
+            )
+        return optax.adam(learning_rate=learning_rate)
+
+    # Critic warmup is opt-in and only valid for a decoupled policy hypernet.
+    # Cold MORLAX (epochs == 0, or no BC init) keeps the original Adam.
+    critic_warmup_epochs = int(critic_warmup_epochs)
+    use_critic_warmup = (
+        init_hypernetwork_params is not None and critic_warmup_epochs > 0
+    )
+    policy_labels = None
+    policy_grad_mask = None
+    if use_critic_warmup and not _has_decoupled_policy(init_hypernetwork_params):
+        print(
+            '[morlax] Warning: critic warmup requires a decoupled policy '
+            'hypernetwork (DualA2CHypernet with policy* params). Disabling '
+            'critic warmup so shared actor-critic layers are not corrupted.'
         )
+        use_critic_warmup = False
+    if use_critic_warmup:
+        base_opt = _base_optimizer()
+        policy_labels = _policy_value_labels(
+            losses.MORLAXNetworkParams(hypernetwork=init_hypernetwork_params)
+        )
+        policy_grad_mask = jax.tree_util.tree_map(
+            lambda label: jnp.asarray(label == 'policy'), policy_labels
+        )
+        optimizer = optax.multi_transform(
+            {'policy': base_opt, 'value': base_opt},
+            policy_labels,
+        )
+        print(
+            f'[morlax] Critic warmup for {critic_warmup_epochs} epoch(s); '
+            'policy params and their Adam state stay frozen.'
+        )
+    else:
+        critic_warmup_epochs = 0
+        optimizer = _base_optimizer()
 
     loss_fn = functools.partial(
         losses.compute_morlax_loss,
@@ -474,17 +560,47 @@ def train(
         carry,
         data: acting.MultiObjectiveTransition,
         normalizer_params: running_statistics.RunningStatisticsState,
+        freeze_policy: jnp.ndarray,
     ):
         optimizer_state, params, key = carry
         key, key_loss = jax.random.split(key)
-        (_, metrics), params, optimizer_state = gradient_update_fn(
-            params,
-            normalizer_params,
-            data,
-            key_loss,
-            optimizer_state=optimizer_state,
-        )
+        if not use_critic_warmup:
+            (_, metrics), params, optimizer_state = gradient_update_fn(
+                params,
+                normalizer_params,
+                data,
+                key_loss,
+                optimizer_state=optimizer_state,
+            )
+            return (optimizer_state, params, key), metrics
 
+        (_, metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(
+            params, normalizer_params, data, key_loss
+        )
+        grads = jax.lax.pmean(grads, axis_name=_PMAP_AXIS_NAME)
+
+        def _frozen(grads, optimizer_state, params):
+            # Zero policy grads, then put the policy Adam state back so count/mu/nu
+            # stay at their initial zeros instead of absorbing masked updates.
+            grads = _zero_policy_grads(grads, policy_grad_mask)
+            updates, new_opt_state = optimizer.update(grads, optimizer_state, params)
+            new_params = optax.apply_updates(params, updates)
+            new_opt_state = new_opt_state._replace(
+                inner_states={
+                    'policy': optimizer_state.inner_states['policy'],
+                    'value': new_opt_state.inner_states['value'],
+                }
+            )
+            return new_params, new_opt_state
+
+        def _live(grads, optimizer_state, params):
+            updates, new_opt_state = optimizer.update(grads, optimizer_state, params)
+            new_params = optax.apply_updates(params, updates)
+            return new_params, new_opt_state
+
+        params, optimizer_state = jax.lax.cond(
+            freeze_policy, _frozen, _live, grads, optimizer_state, params
+        )
         return (optimizer_state, params, key), metrics
 
     def sgd_step(
@@ -492,6 +608,7 @@ def train(
         unused_t,
         data: acting.MultiObjectiveTransition,
         normalizer_params: running_statistics.RunningStatisticsState,
+        freeze_policy: jnp.ndarray,
     ):
         optimizer_state, params, key = carry
         key, key_perm, key_grad = jax.random.split(key, 3)
@@ -503,7 +620,11 @@ def train(
 
         shuffled_data = jax.tree_util.tree_map(convert_data, data)
         (optimizer_state, params, _), metrics = jax.lax.scan(
-            functools.partial(minibatch_step, normalizer_params=normalizer_params),
+            functools.partial(
+                minibatch_step,
+                normalizer_params=normalizer_params,
+                freeze_policy=freeze_policy,
+            ),
             (optimizer_state, params, key_grad),
             shuffled_data,
             length=num_minibatches,
@@ -514,6 +635,7 @@ def train(
         carry: Tuple[MOTrainingState, envs.State, PRNGKey], unused_t, iteration
     ) -> Tuple[Tuple[MOTrainingState, envs.State, PRNGKey], Metrics]:
         training_state, state, key = carry
+        freeze_policy = iteration < critic_warmup_epochs
         key_sgd, key_generate_unroll, key_pref, new_key = jax.random.split(key, 4)
         directive = sample_preferences(
             key         = key_pref,
@@ -575,7 +697,10 @@ def train(
         )
         (optimizer_state, params, _), metrics = jax.lax.scan(
             functools.partial(
-                sgd_step, data=data, normalizer_params=normalizer_params
+                sgd_step,
+                data=data,
+                normalizer_params=normalizer_params,
+                freeze_policy=freeze_policy,
             ),
             (training_state.optimizer_state, training_state.params, key_sgd),
             (),
@@ -775,6 +900,8 @@ def train(
             training_state.normalizer_params,
             training_state.params.hypernetwork,
         ))
+        if epoch_callback is not None:
+            epoch_callback(it, _unpmap(training_state))
 
         policy_params_fn(current_step, hypernetwork_inference_fn, params)
 

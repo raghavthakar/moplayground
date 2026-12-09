@@ -198,6 +198,26 @@ def _log_eval_report(run, prefix: str, report: dict, step: int = 0):
     run.log(metrics, step=step)
 
 
+def _perturb_directive(directive, key, std: float):
+    """Gaussian simplex smoothing: clip to >= 1e-4 and renormalize."""
+    eps = std * jax.random.normal(key, directive.shape)
+    directive = jnp.clip(directive + eps, 1e-4)
+    return directive / jnp.sum(directive, axis=-1, keepdims=True)
+
+
+def _with_directive(batch, directive):
+    out = {
+        'observation': batch['observation'],
+        'raw_action': batch['raw_action'],
+        'directive': directive,
+    }
+    if 'target_loc' in batch:
+        out['target_loc'] = batch['target_loc']
+    if 'target_scale' in batch:
+        out['target_scale'] = batch['target_scale']
+    return out
+
+
 def pretrain_hypernetwork(
     networks: factory.MORLAXNetworks,
     normalizer: running_statistics.RunningStatisticsState,
@@ -208,25 +228,47 @@ def pretrain_hypernetwork(
     lr: float,
     seed: int = 0,
     log_every: int = 1000,
+    pref_jitter_std: float = 0.05,
     run=None,
 ):
-    """Supervised-BC a MORLAX hypernetwork on ``buffer``; return its params.
+    """Distill teacher demos into a MORLAX hypernetwork; return its params.
 
-    ``buffer`` is the jax demo buffer from ``teacher_demos.demo_buffer_to_jax``:
-    ``{'observation': {'state': (N, obs)}, 'raw_action': (N, act),
-    'directive': (N, num_obj)}``.
+    When ``buffer`` carries ``target_loc`` / ``target_scale``, the loss is the
+    analytical Gaussian KL ``KL(N(loc_T, scale_T^2) || N(loc_S, scale_S^2))``.
+    Otherwise it falls back to NLL on ``raw_action``. ``pref_jitter_std > 0``
+    perturbs the preference label on the simplex before the hypernetwork.
     """
     hyper = networks.hypernetwork
     policy_apply = jax.vmap(networks.policy_network.apply, in_axes=(None, 0, 0))
     parametric_action_distribution = networks.parametric_action_distribution
+    use_kl = 'target_loc' in buffer and 'target_scale' in buffer
 
     def bc_loss(params, batch):
         policy_params, _ = hyper.apply(params, batch['directive'])
         logits = policy_apply(normalizer, policy_params, batch['observation'])
+        if use_kl:
+            s_loc, s_scale_raw = jnp.split(logits, 2, axis=-1)
+            s_scale = jax.nn.softplus(s_scale_raw) + 1e-3
+            t_loc = batch['target_loc']
+            t_scale = batch['target_scale']
+            kl = (
+                jnp.log(s_scale / t_scale)
+                + (jnp.square(t_scale) + jnp.square(t_loc - s_loc))
+                / (2.0 * jnp.square(s_scale))
+                - 0.5
+            )
+            loss = jnp.mean(kl)
+            metrics = {
+                'bc/loss': loss,
+                'bc/mean_mse': jnp.mean(jnp.square(s_loc - t_loc)),
+                'bc/student_std_mean': jnp.mean(s_scale),
+            }
+            return loss, metrics
         log_prob = parametric_action_distribution.log_prob(
             logits, batch['raw_action']
         )
-        return -jnp.mean(log_prob)
+        loss = -jnp.mean(log_prob)
+        return loss, {'bc/loss': loss}
 
     params = hyper.init(jax.random.PRNGKey(seed))
     optimizer = optax.adam(lr)
@@ -234,18 +276,35 @@ def pretrain_hypernetwork(
 
     @jax.jit
     def train_step(params, opt_state, key):
-        batch = sample_bc_batch(key, buffer, batch_size)
-        loss, grads = jax.value_and_grad(bc_loss)(params, batch)
+        key, sample_key, jitter_key = jax.random.split(key, 3)
+        batch = sample_bc_batch(sample_key, buffer, batch_size)
+        if pref_jitter_std > 0.0:
+            directive = _perturb_directive(
+                batch['directive'], jitter_key, pref_jitter_std
+            )
+            batch = _with_directive(batch, directive)
+        (loss, metrics), grads = jax.value_and_grad(bc_loss, has_aux=True)(
+            params, batch
+        )
         updates, opt_state = optimizer.update(grads, opt_state)
-        return optax.apply_updates(params, updates), opt_state, loss
+        params = optax.apply_updates(params, updates)
+        return params, opt_state, metrics
 
     key = jax.random.PRNGKey(seed)
     for step in range(1, steps + 1):
         key, sub = jax.random.split(key)
-        params, opt_state, loss = train_step(params, opt_state, sub)
+        params, opt_state, metrics = train_step(params, opt_state, sub)
         if step == 1 or step % log_every == 0 or step == steps:
-            loss_f = float(loss)
-            print(f'  [bc {step}/{steps}] loss={loss_f:.4f}')
+            metrics_f = {name: float(value) for name, value in metrics.items()}
+            extra = ''
+            if 'bc/mean_mse' in metrics_f:
+                extra = (
+                    f' mse={metrics_f["bc/mean_mse"]:.4f}'
+                    f' std={metrics_f["bc/student_std_mean"]:.4f}'
+                )
+            print(
+                f'  [bc {step}/{steps}] loss={metrics_f["bc/loss"]:.4f}{extra}'
+            )
             if run is not None:
-                run.log({'bc/loss': loss_f}, step=step)
+                run.log(metrics_f, step=step)
     return params
