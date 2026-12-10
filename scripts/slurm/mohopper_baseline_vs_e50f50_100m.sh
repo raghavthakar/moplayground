@@ -14,19 +14,13 @@
 # This is the 50/50 cell of that matrix: cold MORLAX vs 50M explore / 50M
 # finetune. Same config, seeds, threshold, and eval cadence as the full
 # 100M hopper sweep — just the two cells that answer baseline vs 50/50.
-# Logs to W&B project SMORL (scripts/migration_sweep.py).
+# Superseded for new work by scripts/slurm/submit_smorl_domain_splits.sh
+# (group smorl-hopper). Kept for the finished 10-seed baseline / e50 smoke.
+# Those runs were re-homed into W&B group smorl-hopper.
 #
 # Matrix:
 #   [0-9]  baseline-100m seed0..9
 #   [10-19] e50-f50      seed0..9
-#
-# Submit from the moplayground checkout on the login node:
-#   sbatch scripts/slurm/mohopper_baseline_vs_e50f50_100m.sh
-# Preview:
-#   python -m scripts.migration_sweep --list \
-#     --base config/morlax/mohopper_sparse_migration_100m.yaml \
-#     --total-m 100 --splits "50,50" --seeds "0,1,2,3,4,5,6,7,8,9" \
-#     --threshold 50,50 --group smorl-hopper-thr50x50-100m
 
 set -euo pipefail
 
@@ -37,7 +31,7 @@ TOTAL_M=100
 SPLITS="50,50"
 SEEDS="0,1,2,3,4,5,6,7,8,9"
 THRESHOLD="50,50"
-GROUP=smorl-hopper-thr50x50-100m
+GROUP=smorl-hopper
 SAVE_DIR=/nfs/stak/users/thakarr/hpc-share/SMORL/results/smorl_migration_100m/hopper/thr50x50
 
 INDEX="${SLURM_ARRAY_TASK_ID:-0}"
