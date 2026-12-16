@@ -230,6 +230,7 @@ def pretrain_hypernetwork(
     log_every: int = 1000,
     pref_jitter_std: float = 0.05,
     run=None,
+    init_params=None,
 ):
     """Distill teacher demos into a MORLAX hypernetwork; return its params.
 
@@ -270,7 +271,7 @@ def pretrain_hypernetwork(
         loss = -jnp.mean(log_prob)
         return loss, {'bc/loss': loss}
 
-    params = hyper.init(jax.random.PRNGKey(seed))
+    params = hyper.init(jax.random.PRNGKey(seed)) if init_params is None else init_params
     optimizer = optax.adam(lr)
     opt_state = optimizer.init(params)
 
