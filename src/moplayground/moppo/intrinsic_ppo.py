@@ -325,8 +325,13 @@ def train(
     rnd_learning_rate: float = 1e-4,
     rnd_reward_scale: float = 1.0,
     unlock_thresholds: Optional[Sequence[float]] = None,
+    initial_state=None,
+    state_callback=None,
+    stop_fn=None,
+    eval_interval_steps=None,
+    switching_monitor_seed=None,
 ):
-    """Train IntrinsicPPO; evaluate breakthroughs on ungated extrinsic returns."""
+    """Train IntrinsicPPO, optionally resuming state with a phase-local step count."""
     assert batch_size * num_minibatches % num_envs == 0
     xt = time.time()
 
@@ -353,6 +358,18 @@ def train(
             )
         )
     )
+
+    epoch_sizes = [int(num_training_steps_per_epoch)] * num_evals_after_init
+    if eval_interval_steps is not None:
+        from moplayground.learning.phase_control import epoch_lengths
+        if num_resets_per_eval:
+            raise ValueError('Alternating schedules require num_resets_per_eval=0.')
+        epoch_sizes = epoch_lengths(num_timesteps, env_step_per_training_step, eval_interval_steps)
+        num_evals_after_init = len(epoch_sizes)
+        num_evals = num_evals_after_init + 1
+        num_timesteps = sum(epoch_sizes) * env_step_per_training_step
+    if initial_state is not None and device_count != 1:
+        raise ValueError('Explorer state continuation currently requires one device.')
 
     key = jax.random.PRNGKey(seed)
     key = jax.random.fold_in(key, process_id)
@@ -563,32 +580,32 @@ def train(
         )
         return (new_training_state, state, new_key), metrics
 
-    def training_epoch(training_state, state, key):
+    def training_epoch(training_state, state, key, steps):
         (training_state, state, _), loss_metrics = jax.lax.scan(
             training_step,
             (training_state, state, key),
             (),
-            length=num_training_steps_per_epoch,
+            length=steps,
         )
         loss_metrics = jax.tree_util.tree_map(jnp.mean, loss_metrics)
         return training_state, state, loss_metrics
 
-    training_epoch = jax.pmap(training_epoch, axis_name=_PMAP_AXIS_NAME)
+    training_epoch = jax.pmap(training_epoch, axis_name=_PMAP_AXIS_NAME, static_broadcasted_argnums=(3,))
 
     training_walltime = 0.0
 
-    def training_epoch_with_timing(training_state, env_state, key):
+    def training_epoch_with_timing(training_state, env_state, key, steps):
         nonlocal training_walltime
         t = time.time()
         training_state, env_state = _strip_weak_type((training_state, env_state))
-        result = training_epoch(training_state, env_state, key)
+        result = training_epoch(training_state, env_state, key, steps)
         training_state, env_state, metrics = _strip_weak_type(result)
         metrics = jax.tree_util.tree_map(jnp.mean, metrics)
         jax.tree_util.tree_map(lambda x: x.block_until_ready(), metrics)
         epoch_training_time = time.time() - t
         training_walltime += epoch_training_time
         sps = (
-            num_training_steps_per_epoch
+            steps
             * env_step_per_training_step
             * max(num_resets_per_eval, 1)
         ) / epoch_training_time
@@ -614,6 +631,8 @@ def train(
         rnd_target_params=rnd_target_params,
         env_steps=types.UInt64(hi=0, lo=0),
     )
+    if initial_state is not None:
+        training_state = initial_state.replace(env_steps=types.UInt64(hi=0, lo=0))
     training_state = jax.device_put_replicated(
         training_state, jax.local_devices()[:local_devices_to_use]
     )
@@ -630,6 +649,10 @@ def train(
         num_objs=num_objectives,
         unlock_thresholds=unlock_thresholds,
     )
+
+    if switching_monitor_seed is not None:
+        from moplayground.learning.switching import MonitoredEvaluator
+        evaluator = MonitoredEvaluator(evaluator, jax.random.PRNGKey(switching_monitor_seed))
 
     current_step = 0
     metrics = {}
@@ -652,6 +675,7 @@ def train(
     ))
     policy_params_fn(current_step, make_policy, params)
 
+    stopped_early = False
     for it in range(num_evals_after_init):
         logging.info('starting iteration %s %s', it, time.time() - xt)
         print(f'starting iteration {it} {time.time() - xt}')
@@ -660,10 +684,9 @@ def train(
             epoch_key, key = jax.random.split(key)
             epoch_keys = jax.random.split(epoch_key, local_devices_to_use)
             training_state, env_state, training_metrics = training_epoch_with_timing(
-                training_state, env_state, epoch_keys
+                training_state, env_state, epoch_keys, epoch_sizes[it]
             )
             current_step = int(_unpmap(training_state.env_steps))
-
             key_envs = jax.vmap(
                 lambda x, s: jax.random.split(x[0], s), in_axes=(0, None)
             )(key_envs, key_envs.shape[1])
@@ -694,13 +717,19 @@ def train(
                 metrics = evaluator.run_evaluation(params, training_metrics)
             logging.info(metrics)
             progress_fn(current_step, metrics)
+            if stop_fn is not None and stop_fn(current_step, metrics):
+                stopped_early = True
+                break
 
     total_steps = current_step
-    if not total_steps >= num_timesteps:
+    if not total_steps >= num_timesteps and not stopped_early:
         raise AssertionError(
             f'Total steps {total_steps} is less than `num_timesteps`={num_timesteps}.'
         )
 
+    if state_callback is not None:
+        state_callback(_unpmap(training_state))
+        metrics = {**metrics, 'training/phase_steps': current_step}
     pmap.assert_is_replicated(training_state)
     params = _unpmap((
         training_state.normalizer_params,

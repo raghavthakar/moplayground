@@ -422,6 +422,11 @@ def train(
     restore_params          : Optional[Any] = None,
     restore_value_fn        : bool = True,
     run_evals               : bool = True,
+    initial_state          : Any = None,
+    state_callback         : Any = None,
+    stop_fn                : Any = None,
+    eval_interval_steps    : Any = None,
+    switching_monitor_seed : Any = None,
 ):
     assert batch_size * num_minibatches % num_envs == 0
     xt = time.time()
@@ -436,6 +441,16 @@ def train(
     num_evals_after_init = max(num_evals - 1, 1)
     num_training_steps_per_epoch = num_timesteps / (num_evals_after_init * env_step_per_training_step * max(num_resets_per_eval, 1))
     num_training_steps_per_epoch = np.ceil(num_training_steps_per_epoch).astype(int)
+
+    epoch_sizes = [int(num_training_steps_per_epoch)] * num_evals_after_init
+    if eval_interval_steps is not None:
+        from moplayground.learning.phase_control import epoch_lengths
+        if num_resets_per_eval:
+            raise ValueError('Alternating schedules require num_resets_per_eval=0.')
+        epoch_sizes = epoch_lengths(num_timesteps, env_step_per_training_step, eval_interval_steps)
+        num_evals_after_init = len(epoch_sizes)
+        num_evals = num_evals_after_init + 1
+        num_timesteps = sum(epoch_sizes) * env_step_per_training_step
 
     # Get random keys
     local_key, key_env, eval_key, key_policy, key_value = _get_random_keys(seed, process_id)
@@ -534,6 +549,10 @@ def train(
     else:
         critic_warmup_epochs = 0
         optimizer = _base_optimizer()
+
+    if initial_state is not None:
+        # Resume the same optimizer layout without restarting critic warmup.
+        critic_warmup_epochs = 0
 
     loss_fn = functools.partial(
         losses.compute_morlax_loss,
@@ -716,7 +735,7 @@ def train(
         return (new_training_state, state, new_key), metrics
 
     def training_epoch(
-        training_state: MOTrainingState, state: envs.State, key: PRNGKey, it: int
+        training_state: MOTrainingState, state: envs.State, key: PRNGKey, it: int, steps: int
     ) -> Tuple[MOTrainingState, envs.State, Metrics]:
         training_step_iter = functools.partial(
             training_step,
@@ -726,21 +745,21 @@ def train(
             training_step_iter,
             (training_state, state, key),
             (),
-            length=num_training_steps_per_epoch,
+            length=steps,
         )
         loss_metrics = jax.tree_util.tree_map(jnp.mean, loss_metrics)
         return training_state, state, loss_metrics
 
-    training_epoch = jax.pmap(training_epoch, axis_name=_PMAP_AXIS_NAME, in_axes=(0, 0, 0, None))
+    training_epoch = jax.pmap(training_epoch, axis_name=_PMAP_AXIS_NAME, in_axes=(0, 0, 0, None, None), static_broadcasted_argnums=(4,))
 
     # Note that this is NOT a pure jittable method.
     def training_epoch_with_timing(
-        training_state: MOTrainingState, env_state: envs.State, key: PRNGKey, it: int
+        training_state: MOTrainingState, env_state: envs.State, key: PRNGKey, it: int, steps: int
     ) -> Tuple[MOTrainingState, envs.State, Metrics]:
         nonlocal training_walltime
         t = time.time()
         training_state, env_state = _strip_weak_type((training_state, env_state))
-        result = training_epoch(training_state, env_state, key, it)
+        result = training_epoch(training_state, env_state, key, it, steps)
         training_state, env_state, metrics = _strip_weak_type(result)
 
         metrics = jax.tree_util.tree_map(jnp.mean, metrics)
@@ -749,11 +768,11 @@ def train(
         epoch_training_time = time.time() - t
         training_walltime += epoch_training_time
         sps = (
-            num_training_steps_per_epoch
+            steps
             * env_step_per_training_step
             * max(num_resets_per_eval, 1)
         ) / epoch_training_time
-        print(f'{num_training_steps_per_epoch=}, {env_step_per_training_step=}')
+        print(f'{steps=}, {env_step_per_training_step=}')
         metrics = {
             'training/sps': sps,
             'training/walltime': training_walltime,
@@ -795,6 +814,13 @@ def train(
         normalizer_params=normalizer_params,
         env_steps=types.UInt64(hi=0, lo=0),
     )
+    if initial_state is not None:
+        if (jax.tree_util.tree_structure(initial_state.optimizer_state)
+                != jax.tree_util.tree_structure(training_state.optimizer_state)):
+            raise ValueError('Resumed MORLAX optimizer layout differs from the original.')
+        training_state = initial_state.replace(
+            env_steps=types.UInt64(hi=0, lo=0),
+        )
 
     if restore_checkpoint_path is not None:
         print('restoring checkpoint')
@@ -842,8 +868,19 @@ def train(
         episode_length = episode_length,
         action_repeat  = action_repeat,
         key            = eval_key,
-        num_objs       = num_objectives
+        num_objs       = num_objectives,
     )
+
+    if switching_monitor_seed is not None:
+        from moplayground.learning.switching import MonitoredEvaluator
+        monitor = acting.Evaluator(
+            eval_env=eval_env,
+            eval_policy_fn=functools.partial(hypernetwork_inference_fn, deterministic=True),
+            num_eval_envs=84, episode_length=episode_length, action_repeat=action_repeat,
+            key=jax.random.PRNGKey(switching_monitor_seed), num_objs=num_objectives,
+            eval_preferences=[[i / 20, 1 - i / 20] for i in range(21)],
+        )
+        evaluator = MonitoredEvaluator(evaluator, jax.random.PRNGKey(switching_monitor_seed), monitor)
 
     training_metrics = {}
     training_walltime = 0
@@ -882,7 +919,7 @@ def train(
             epoch_key, local_key = jax.random.split(local_key)
             epoch_keys = jax.random.split(epoch_key, local_devices_to_use)
             (training_state, env_state, training_metrics) = (
-                training_epoch_with_timing(training_state, env_state, epoch_keys, it)
+                training_epoch_with_timing(training_state, env_state, epoch_keys, it, epoch_sizes[it])
             )
             current_step = int(_unpmap(training_state.env_steps))
 
@@ -926,6 +963,8 @@ def train(
             logging.info(metrics)
             try:
                 progress_fn(current_step, metrics)
+                if stop_fn is not None and stop_fn(current_step, metrics):
+                    raise StopTraining()
             except StopTraining:
                 print(
                     f'StopTraining at step {current_step} '
@@ -948,6 +987,9 @@ def train(
 
     # If there was no mistakes the training_state should still be identical on all
     # devices.
+    if state_callback is not None:
+        state_callback(_unpmap(training_state))
+        metrics = {**metrics, 'training/phase_steps': current_step}
     pmap.assert_is_replicated(training_state)
     params = _unpmap((
         training_state.normalizer_params,
