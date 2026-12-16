@@ -108,6 +108,7 @@ class Evaluator:
         episode_length: int,
         action_repeat: int,
         key: PRNGKey,
+        eval_preferences=None,
     ):
         self._key = key
         self._eval_walltime = 0.0
@@ -132,6 +133,7 @@ class Evaluator:
         self._steps_per_unroll = episode_length * num_eval_envs
         self.num_eval_envs = num_eval_envs
         self.num_objs = num_objs
+        self.eval_preferences = eval_preferences
 
     def run_evaluation(
         self,
@@ -144,7 +146,11 @@ class Evaluator:
 
         t = time.time()
         _, w_key = jax.random.split(self._key)
-        directives = jax.random.dirichlet(key=w_key, alpha=jnp.ones(self.num_objs), shape=self.num_eval_envs)
+        if self.eval_preferences is None:
+            directives = jax.random.dirichlet(key=w_key, alpha=jnp.ones(self.num_objs), shape=self.num_eval_envs)
+        else:
+            anchors = jnp.asarray(self.eval_preferences)
+            directives = anchors[jnp.arange(self.num_eval_envs) % len(anchors)]
         # directives = jnp.ones((self.num_eval_envs, self.num_objs)) / self.num_objs
         eval_state = self._generate_eval_unroll(policy_params, unroll_key, directives)
         eval_metrics = eval_state.info['eval_metrics']
