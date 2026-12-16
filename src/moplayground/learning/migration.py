@@ -336,6 +336,10 @@ def train_migration(config, env, eval_env, run_factory=None):
     Archive checkpoints stay on the phase-local step.
     """
     config = create_config_dict(config)
+    if config.get('alternating_params') is not None:
+        from moplayground.learning.alternating import train_alternating
+        return train_alternating(config, env, eval_env, run_factory=run_factory)
+
     mp = config.migration_params
     base_name = config.name
     group = base_name
